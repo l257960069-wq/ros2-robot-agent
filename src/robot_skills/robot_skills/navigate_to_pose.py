@@ -3,7 +3,7 @@ import math       #导入数学库
 import time       #程序进行的时间
 from rclpy import Future
 from std_msgs.msg import String #std_msgs/msg/String data字段
-from rclpy.action import ActionClient, ActionServer #拿出ROS2的ActionClient
+from rclpy.action import ActionClient, ActionServer,CancelResponse #拿出ROS2的ActionClient
 from  nav2_msgs.action import NavigateToPose #引入Action类
 from rclpy.node import Node    #从rclpy.node导入node类
 from action_msgs.msg import GoalStatus
@@ -23,7 +23,9 @@ class NavigateToPoseSkill(Node): #定义一种对象类型，继承ROS2的node
      self._action_server=   ActionServer(self,
                                          NavigateSkill,
                                          '/navigate_skill' , #运行时创建一个具体的action接口的名字，文件不需要提前存在，agent的名字
-                                         self.execute_navigate_skill   #也是一种callback
+                                         self.execute_navigate_skill,  #也是一种callback
+                                         cancel_callback=self.cancel_skill_callback   #收到取消请求时，调用这个回调函数
+
      )
 
 
@@ -43,6 +45,15 @@ class NavigateToPoseSkill(Node): #定义一种对象类型，继承ROS2的node
      self.task_active = False
      self._skill_done_future=None 
      self._skill_goal_handle=None
+
+    # 保存 Nav2 返回的 Goal Handle
+     self._nav2_goal_handle = None
+    # 是否已经有人请求取消导航
+     self._nav2_cancel_requested = False
+    # Nav2 是否确认以 CANCELED 状态结束
+     self._nav2_cancel_confirmed = False
+    # 用来跟踪取消响应的 Future
+     self._nav2_cancel_future = None
 
    def command_callback(self,msg):    #msg是自己定义的参数变量
           place=msg.data.strip()   #局部变量
@@ -66,6 +77,11 @@ class NavigateToPoseSkill(Node): #定义一种对象类型，继承ROS2的node
       self.retry_count= 0
       self.feedback_count = 0
       self.nav2_recoveries = 0 
+      self._nav2_goal_handle = None
+      self._nav2_cancel_requested = False
+      self._nav2_cancel_confirmed = False
+      self._nav2_cancel_future = None
+
       self.task_start_time = time.monotonic()
       self.task_active=True
       x,y,yaw=self.locations[place]
@@ -95,6 +111,12 @@ class NavigateToPoseSkill(Node): #定义一种对象类型，继承ROS2的node
 
    def goal_response_callback(self,future):     #self表明操作对象
            goal_handle=future.result()               #返回的对象类型，是 rclpy 的 ClientGoalHandle代表这次具体导航任务的句柄
+           # 保存本次 Nav2 Goal Handle，供后续取消使用
+           self._nav2_goal_handle = goal_handle
+            # 如果取消请求比 Goal Handle 更早到达，现在补发取消
+           if self._nav2_cancel_requested:
+                self._send_nav2_cancel()
+
            if not goal_handle.accepted:
               self.get_logger().info('Goal rejected')
               self.task_active = False
@@ -126,14 +148,25 @@ class NavigateToPoseSkill(Node): #定义一种对象类型，继承ROS2的node
        elif status == GoalStatus.STATUS_CANCELED:
             self.get_logger().info('Navigation canceled')
             self.task_active = False
+            self._nav2_goal_handle = None
+            self._nav2_cancel_confirmed = True
+
             self.print_task_summary(False) 
             self.finish_skill_action(
             False,
             'Navigation canceled',
-            0
+            -3
         )
 
        elif status == GoalStatus.STATUS_ABORTED:
+            if self._nav2_cancel_requested:
+                self.task_active = False
+                self.finish_skill_action(
+                    False,
+                    "取消请求期间导航已终止",
+                    result.error_code,
+                )
+                return
             self.get_logger().error(
             f'Navigation aborted: '
             f'error_code={result.error_code}, '
@@ -240,7 +273,7 @@ class NavigateToPoseSkill(Node): #定义一种对象类型，继承ROS2的node
          f'skill_retries={self.retry_count}, '
          f'nav2_recoveries={self.nav2_recoveries}'
       )   
-
+#表示这个函数是一个协程函数，里面可以使用 await
    async def execute_navigate_skill(self,goal_handle):#ROS2给server的一个对象：当前这个具体 Action 任务的控制句柄
        place=goal_handle.request.place.strip()       #handle实际上是一个形参，rclpy 会按照这个 callback 的接口规定
 
@@ -270,13 +303,72 @@ class NavigateToPoseSkill(Node): #定义一种对象类型，继承ROS2的node
        result.success=success
        result.message=message 
        result.error_code=error_code
-       if success :
+       if self._nav2_cancel_confirmed and goal_handle.is_cancel_requested:
+    # Nav2 确认取消，且当前 Skill Goal 收到了取消请求
+           goal_handle.canceled()
+       elif success :
            goal_handle.succeed()
        else:
            goal_handle.abort()
        return result
 #set rusult把结果放进去;future.result把结果拿出来
 
+   def cancel_skill_callback(self, goal_handle):
+        """接收 RobotAgent 对当前 NavigateSkill Goal 的取消请求。"""
+
+        # 确认当前确实有正在执行的 Skill Goal
+        if self._skill_goal_handle is None or not self.task_active:
+            return CancelResponse.REJECT
+
+        # 避免取消到另一个任务
+        if goal_handle.goal_id.uuid != self._skill_goal_handle.goal_id.uuid:
+            return CancelResponse.REJECT
+
+        # 记录：已经收到取消请求
+        self._nav2_cancel_requested = True
+
+        self.get_logger().info("收到 NavigateSkill 取消请求")
+
+        # 如果 Nav2 已接受导航 Goal， 发送取消请求
+        if self._nav2_goal_handle is not None:
+            self._send_nav2_cancel()
+
+        return CancelResponse.ACCEPT
+   
+   def _send_nav2_cancel(self) -> None:
+        """通过当前 Nav2 Goal Handle 请求取消导航。"""
+
+        if self._nav2_goal_handle is None:
+            return
+
+        # 防止对同一个 Goal 重复发送取消请求
+        if self._nav2_cancel_future is not None:
+            return
+
+        # 异步向 Nav2 请求取消当前导航 Goal
+        self._nav2_cancel_future = (
+            self._nav2_goal_handle.cancel_goal_async()
+        )
+
+        # 注册取消响应回调
+        self._nav2_cancel_future.add_done_callback(
+            self._on_nav2_cancel_response
+        )
+
+
+   def _on_nav2_cancel_response(self, future) -> None:
+        """处理 Nav2 对取消请求的响应。"""
+
+        try:
+            response = future.result()
+        except Exception as exc:
+            self.get_logger().error(f"Nav2 取消请求异常：{exc}")
+            return
+
+        if response.goals_canceling:
+            self.get_logger().info("Nav2 已接受取消请求")
+        else:
+            self.get_logger().warning("Nav2 未接受取消请求")
 
 def main(args=None):
     rclpy.init(args=args) #初始化通信环境

@@ -11,8 +11,11 @@ setup(
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
     ],
-    package_data={'': ['py.typed']},
-    install_requires=['setuptools'],
+    package_data={'robot_agent':['config/*.yaml'],
+        '': ['py.typed']},
+    install_requires=['setuptools',
+                      'pydantic>=2.0,<3.0',
+                      'PyYAML>=6.0',],
     zip_safe=True,
     maintainer='zhengze',
     maintainer_email='zhengze@todo.todo',
@@ -23,6 +26,7 @@ setup(
             'pytest',
         ],
     },
+    #只有你希望作为命令直接启动的程序，通常才需要注册相应的入口。
     entry_points={
         'console_scripts': [ 'agent_node = robot_agent.agent_node:main','benchmark = robot_agent.benchmark:main',]
     },

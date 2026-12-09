@@ -175,11 +175,11 @@ while True:
     extra_body={"thinking": {"type": "disabled"}}
 )
 
-# 4. 提取 DeepSeek 的返回消息
+# 4. 提取 DeepSeek 的返回消息   SDK 已经替你把 JSON 解析成了具有属性的模型对象
     message = response.choices[0].message
     if message.tool_calls:
         messages.append(
-        message.model_dump(exclude_none=True)
+        message.model_dump(exclude_none=True)   #将模型对象转回字典
     )
 
 # 5. 查看模型是否选择了工具

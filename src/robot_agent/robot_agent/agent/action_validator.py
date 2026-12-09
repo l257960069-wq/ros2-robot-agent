@@ -1,7 +1,6 @@
 from typing import Literal    #Literal 是 Python typing 模块提供的类型标注工具
 from pathlib import Path
 import yaml
-from typing import  Literal
 from pydantic import BaseModel,ConfigDict,field_validator
 
 #打开 YAML 文件，读取允许导航的地点，并返回一个 Python 列表。
@@ -35,7 +34,7 @@ class NavigateArguments(BaseModel):
 
    # target:Literal["kitchen","room"]  #表示这个字段允许的值限定为 "kitchen" 或 "room"，类型标注
 
-
+   #参数
 def validate_action(name:str,arguments:dict):    #类型标注
     if name !="navigate_to_location":
         raise ValueError(f"Unkonwn tool:{name}")

@@ -194,7 +194,7 @@ class RobotAgent(Node):
          self._retry_timer.cancel()
          self.destroy_timer(self._retry_timer)
          self._retry_timer=None
-         self.get_logger.info(f'Agent decision navigation to{self._current_target}')
+         self.get_logger().info(f'Agent decision navigation to{self._current_target}')
          self.send_navigate_goal(self._current_target)
     def navigation_feedback_callback(self,feedback_msg):
          feedback=feedback_msg.feedback
