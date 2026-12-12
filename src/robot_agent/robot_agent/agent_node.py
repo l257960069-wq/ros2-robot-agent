@@ -7,11 +7,22 @@ from rclpy.node import Node
 from std_msgs.msg import String
 from rclpy.action import ActionClient
 from robot_skills_interfaces.action import NavigateSkill
+# [优化改动] 引入统一语义地图加载函数，避免在 parse_command 中硬编码地点
+from robot_agent.config.semantic_map import load_semantic_map
+
+# [Bug修复] NavigateSkill.action 中 error_code 为 uint16 无符号整数，统一定义无符号错误码避免赋负值报错
+ERROR_UNKNOWN_COMMAND = 1001
+ERROR_AGENT_BUSY = 1002
+ERROR_GOAL_REJECTED = 1004
+ERROR_SERVER_UNAVAILABLE = 1005
 
 
 class RobotAgent(Node):
     def __init__(self):
         super().__init__('robot_agent')      #super() python 内置方法，调用父类初始化方法
+        # [优化改动] 声明 ROS 2 参数 semantic_map_path，便于 launch 文件传入自定义地图路径
+        self.declare_parameter('semantic_map_path', '')
+        self._known_targets = self._load_known_targets()
         self.command_sub=self.create_subscription(        #命令接受
             String,
             '/agent/command',
@@ -42,6 +53,17 @@ class RobotAgent(Node):
                         /'benchmark_result'
                         /'agent_runs.csv'
                         )
+
+    # [优化改动-开始] 从 configs/semantic_map.yaml 动态加载所有合法导航目标（含测试点），找不到文件时回退默认集合
+    def _load_known_targets(self) -> set[str]:
+        param_path = str(self.get_parameter('semantic_map_path').value).strip()
+        try:
+            semantic_map = load_semantic_map(param_path or None)
+            return set(semantic_map.keys())
+        except (FileNotFoundError, ValueError) as exc:
+            self.get_logger().warning(f'Semantic map load fallback: {exc}')
+            return {'kitchen', 'room', 'unreachable', 'blocked'}
+    # [优化改动-结束]
    
     def command_callback(self,msg):
         raw=msg.data.strip()
@@ -77,6 +99,13 @@ class RobotAgent(Node):
            self.get_logger().info(
             f'Cannot understand command: {command}'
         )
+           # [Bug修复] 无法解析带 task_id 的指令时也发布拒绝回执，避免上游 RosBridge 长时间等待超时
+           self.report_rejection(
+               task_id,
+               command,
+               f'Cannot understand command: {command}',
+               error_code=ERROR_UNKNOWN_COMMAND,
+           )
            return
 
         self.get_logger().info(f'Parsed task: {task}')
@@ -94,7 +123,8 @@ class RobotAgent(Node):
             self.report_rejection(
                task_id,
                task["target"],
-               reason
+               reason,
+               error_code=ERROR_AGENT_BUSY,  # [Bug修复] 使用无符号错误码替代原 -1
     )
 
             return
@@ -108,26 +138,15 @@ class RobotAgent(Node):
         
     def parse_command(self,command):
         command=command.lower().strip()
-        if command=='go to kitchen':
-            return{
-                'skill':'navigate_to',
-                'target':'kitchen'
-            }
-        if command=='go to room':
-                    return{
-                        'skill':'navigate_to',
-                        'target':'room'
-                    }
-        if command=='go to unreachable':
-           return {
-                'skill':'navigate_to',
-                'target':'unreachable'
-           }
-        if command == 'go to blocked':
-           return {
-        'skill': 'navigate_to',
-        'target': 'blocked'
-    }
+        # [优化改动-开始] 基于语义地图动态匹配 "go to <target>"，替代原先硬编码的 4 个 if 分支
+        if command.startswith('go to '):
+            target = command[len('go to '):].strip()
+            if target in self._known_targets:
+                return {
+                    'skill': 'navigate_to',
+                    'target': target
+                }
+        # [优化改动-结束]
         return None
     def send_navigate_goal(self,target):
         self.get_logger().info(f'Sending navigation skill goal:{target}')
@@ -136,7 +155,7 @@ class RobotAgent(Node):
            self.get_logger().error('NavigateSkill server unavailable')
            result = NavigateSkill.Result()
            result.success = False
-           result.error_code = -2
+           result.error_code = ERROR_SERVER_UNAVAILABLE  # [Bug修复] 原为 -2，违反 uint16 范围约束，改为无符号 1005
            result.message = "NavigateSkill Action Server 不可用"
 
            self.finish_task(result)
@@ -158,7 +177,13 @@ class RobotAgent(Node):
         goal_handle=future.result()
         if not goal_handle.accepted:
              self.get_logger().info('NavigateSkill goal rejected')
-             self._current_target=None
+             # [Bug修复-开始] Goal 被 Action Server 拒绝时必须通过 finish_task 发布结果回执，否则 RosBridge 会挂起直到 180s 超时
+             result = NavigateSkill.Result()
+             result.success = False
+             result.error_code = ERROR_GOAL_REJECTED
+             result.message = 'NavigateSkill Action Server 拒绝了导航请求'
+             self.finish_task(result)
+             # [Bug修复-结束]
              return
         self.get_logger().info('NavigateSkill gaol accepted')
 
@@ -281,7 +306,7 @@ class RobotAgent(Node):
              self.task_result_pub.publish(task_result_msg)
              self.get_logger().info(f'Task result published:{task_result_msg.data}')
     #增加拒绝回执函数
-    def report_rejection(self,task_id,target,reason):
+    def report_rejection(self,task_id,target,reason,error_code=ERROR_AGENT_BUSY):  # [优化改动] 允许传入细分无符号错误码
         if task_id is None:
             return 
 
@@ -291,7 +316,7 @@ class RobotAgent(Node):
         "target": target,
         "message": reason,
         "duration_s": 0.0,
-        "error_code": -1,
+        "error_code": error_code,  # [Bug修复] 使用无符号错误码替代硬编码 -1
         "agent_retries": 0,
         "task_id": task_id
         }

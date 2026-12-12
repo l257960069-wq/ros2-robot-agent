@@ -7,6 +7,8 @@ from pydantic import ValidationError
 from robot_agent.llm.task_planner import TaskPlanner
 from robot_agent.agent.task_executor import TaskExecutor
 from robot_agent.agent.ros_bridge import RosBridge
+# [优化改动] 引入结构化 Trace 日志记录器
+from robot_agent.agent.trace_logger import TraceLogger
 
 
 def main() -> None:
@@ -17,6 +19,9 @@ def main() -> None:
 
     # 2. 创建任务状态机
     executor = TaskExecutor()
+
+    # [优化改动] 创建 JSONL Trace 日志记录器，自动记录每次任务轨迹
+    trace_logger = TraceLogger()
 
     # 3. 初始化 ROS2
     rclpy.init()
@@ -67,10 +72,30 @@ def main() -> None:
             # 8. 把计划和 ROS2 执行方法传给状态机
             print("\n开始执行任务...")
 
-            success = executor.execute(
-                plan,
-                bridge.execute_step,
+            # [优化改动-开始] 接入闭环重规划回调与 Trace 日志，失败时自动触发最多 2 次 Replan
+            def _replan(cmd, completed, failed, reason):
+                print(f"\n[Replan] 步骤失败（{reason}），正在请求 DeepSeek 重新规划...")
+                new_plan = planner.replan(
+                    user_command=cmd,
+                    completed_steps=completed,
+                    failed_step=failed,
+                    failure_reason=reason,
+                    robot_status=bridge.get_robot_status(),
+                )
+                print("[Replan] 新任务计划：")
+                for idx, st in enumerate(new_plan.steps, start=1):
+                    print(f"第 {idx} 步：{st.model_dump()}")
+                return new_plan
+
+            success = executor.execute_with_replan(
+                user_command=user_command,
+                initial_plan=plan,
+                step_handler=bridge.execute_step_detailed,
+                replan_handler=_replan,
+                max_replan_attempts=2,
+                trace_logger=trace_logger,
             )
+            # [优化改动-结束]
 
             # 9. 输出整个任务的最终结果
             print(f"\n任务是否成功：{success}")
@@ -79,6 +104,10 @@ def main() -> None:
                 f"已完成步骤："
                 f"{executor.completed_steps}/{len(plan.steps)}"
             )
+            # [优化改动-开始] 输出重规划次数与 Trace 日志路径
+            print(f"重规划次数：{executor.replan_attempts}")
+            print(f"Trace 已记录至：{trace_logger.log_path}")
+            # [优化改动-结束]
 
             if not success:
                 print(f"失败步骤：{executor.current_step_index}")

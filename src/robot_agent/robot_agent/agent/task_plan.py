@@ -46,9 +46,21 @@ class WaitStep(BaseModel):
     ]
 
 
+# [优化改动-开始] 新增 get_robot_status 技能步骤模型，使多步规划覆盖导航、等待与状态查询三类技能
+class GetStatusStep(BaseModel):
+    """定义查询机器人当前状态步骤（位置与运行状态）。"""
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+    )
+
+    action: Literal["get_robot_status"]
+# [优化改动-结束]
+
+
 TaskStep:TypeAlias=Annotated[
-     NavigateStep|WaitStep,
-     Field(descriminator="action"),  
+     NavigateStep|WaitStep|GetStatusStep,  # [优化改动] 将 GetStatusStep 加入联合步骤类型
+     Field(discriminator="action"),        # [Bug修复] 原代码拼写为 descriminator，修复为 Pydantic v2 正确参数名 discriminator
 ]
 #字典可以作为创建 TaskPlan 实例的输入
 class TaskPlan(BaseModel):

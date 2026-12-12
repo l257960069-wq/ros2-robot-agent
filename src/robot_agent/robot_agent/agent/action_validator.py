@@ -3,8 +3,17 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel,ConfigDict,field_validator
 
+# [优化改动] 引入统一语义地图加载函数，实现 LLM 白名单与 Nav2 坐标单一配置源
+from robot_agent.config.semantic_map import get_llm_allowed_locations
+
 #打开 YAML 文件，读取允许导航的地点，并返回一个 Python 列表。
 def load_locations():
+    # [优化改动-开始] 优先从 configs/semantic_map.yaml 读取 allow_for_llm=true 的地点；若文件不存在则回退到原 locations.yaml
+    try:
+        return get_llm_allowed_locations()
+    except FileNotFoundError:
+        pass
+    # [优化改动-结束]
     path=(
         Path(__file__).resolve().parent.parent
         /"config"

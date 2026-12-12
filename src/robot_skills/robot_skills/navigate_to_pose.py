@@ -1,6 +1,8 @@
 import rclpy      #导入ROS2的Python库
 import math       #导入数学库
 import time       #程序进行的时间
+from pathlib import Path  # [优化改动] 用于查找并加载 configs/semantic_map.yaml
+import yaml               # [优化改动] 解析语义地图 YAML 文件
 from rclpy import Future
 from std_msgs.msg import String #std_msgs/msg/String data字段
 from rclpy.action import ActionClient, ActionServer,CancelResponse #拿出ROS2的ActionClient
@@ -9,9 +11,54 @@ from rclpy.node import Node    #从rclpy.node导入node类
 from action_msgs.msg import GoalStatus
 from nav2_msgs.action import ComputePathToPose
 from robot_skills_interfaces.action import NavigateSkill 
+
+# [Bug修复-开始] NavigateSkill.action 中 error_code 类型为 uint16（0~65535），定义无符号错误码常量避免原代码中赋 -3 抛异常
+ERROR_OK = 0
+ERROR_UNKNOWN_LOCATION = 1001
+ERROR_SKILL_BUSY = 1002
+ERROR_CANCELED = 1003
+ERROR_GOAL_REJECTED = 1004
+# [Bug修复-结束]
+
+# [优化改动-开始] 新增从 configs/semantic_map.yaml 读取目标点坐标的函数，找不到文件时回退默认字典
+def load_poses_from_yaml(config_path: str | Path | None = None) -> dict[str, tuple[float, float, float]]:
+    """优先从统一语义地图 semantic_map.yaml 加载坐标映射。"""
+    candidates: list[Path] = []
+    if config_path:
+        candidates.append(Path(config_path))
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        candidates.append(parent / 'configs' / 'semantic_map.yaml')
+    candidates.append(Path.home() / 'robot_agent_ws' / 'configs' / 'semantic_map.yaml')
+
+    for path in candidates:
+        if path.exists():
+            with path.open('r', encoding='utf-8') as handle:
+                raw = yaml.safe_load(handle) or {}
+            locations = raw.get('locations', {})
+            if isinstance(locations, dict) and locations:
+                poses: dict[str, tuple[float, float, float]] = {}
+                for name, meta in locations.items():
+                    pose = meta.get('pose', {})
+                    poses[str(name).strip()] = (
+                        float(pose['x']),
+                        float(pose['y']),
+                        float(pose.get('yaw', 0.0)),
+                    )
+                return poses
+    return {
+        'kitchen': (2.0, 1.0, 0.0),
+        'unreachable': (100.0, 100.0, 0.0),
+        'blocked': (2.3794236, 2.16840243, -0.00143432617),
+        'room': (0.8777634, -1.75424587, -0.0092468),
+    }
+# [优化改动-结束]
+
 class NavigateToPoseSkill(Node): #定义一种对象类型，继承ROS2的node
    def __init__(self):             #定义一个函数，__init__特殊函数创建对象时自动执行；self是创建的对象在初始化完成之后传给node
      super ().__init__('navigate_to_pose_skill')#初始化node,节点的名字：navigate_to_pose
+     # [优化改动] 声明 ROS 2 参数 semantic_map_path，供 launch 文件传入统一语义地图路径
+     self.declare_parameter('semantic_map_path', '')
      self.command_sub=self.create_subscription(           #创建ROS2 Topic订阅者，属性保存订阅者对象 
         String,           #消息类型
         '/robot_skill/navigate',#topic名字
@@ -37,10 +84,9 @@ class NavigateToPoseSkill(Node): #定义一种对象类型，继承ROS2的node
      self.get_logger().info('Waiting for /navigate_to_pose action server...')
      self._action_client.wait_for_server() #等待对应的action server
      self.get_logger().info('/navigate_to_pose action server in already')    #打印日志 
-     self.locations={'kitchen':(2.0,1.0,0.0),                                #创建字典
-                      'unreachable': (100.0, 100.0, 0.0),
-                      'blocked': (2.3794236, 2.16840243, -0.00143432617),
-                      'room':(0.8777634,-1.75424587,-0.0092468)}
+     # [优化改动] 优先从 configs/semantic_map.yaml 加载坐标映射，替代硬编码字典
+     map_param = str(self.get_parameter('semantic_map_path').value).strip()
+     self.locations = load_poses_from_yaml(map_param or None)               #创建字典
      self.max_retries= 1
      self.task_active = False
      self._skill_done_future=None 
@@ -121,7 +167,7 @@ class NavigateToPoseSkill(Node): #定义一种对象类型，继承ROS2的node
               self.get_logger().info('Goal rejected')
               self.task_active = False
               self.print_task_summary(False)
-              self.finish_skill_action(False,'Nav2 goal rejected',0)
+              self.finish_skill_action(False,'Nav2 goal rejected',ERROR_GOAL_REJECTED)  # [优化改动] 使用明确错误码 1004 区分成功码 0
               return 
            
            self.get_logger().info('Goal accepted')
@@ -143,7 +189,7 @@ class NavigateToPoseSkill(Node): #定义一种对象类型，继承ROS2的node
             self.get_logger().info('Navigation succeeded')
           self.task_active = False
           self.print_task_summary(True)  
-          self.finish_skill_action(True,'Navigation Succeeded',0
+          self.finish_skill_action(True,'Navigation Succeeded',ERROR_OK
                                      )
        elif status == GoalStatus.STATUS_CANCELED:
             self.get_logger().info('Navigation canceled')
@@ -155,7 +201,7 @@ class NavigateToPoseSkill(Node): #定义一种对象类型，继承ROS2的node
             self.finish_skill_action(
             False,
             'Navigation canceled',
-            -3
+            ERROR_CANCELED  # [Bug修复] 原为 -3，违反 NavigateSkill.action 的 uint16 约束，改为无符号 1003
         )
 
        elif status == GoalStatus.STATUS_ABORTED:
@@ -222,8 +268,10 @@ class NavigateToPoseSkill(Node): #定义一种对象类型，继承ROS2的node
            self._skill_done_future is not None
            and not  self._skill_done_future.done()    #future还没结果_skill_done_future.done()=False
        ):
+           # [Bug修复] 对 error_code 做 uint16 安全钳位，防止越界导致 rclpy 序列化异常
+           safe_error_code = max(0, min(65535, int(error_code)))
            self._skill_done_future.set_result(
-               (success,message,error_code)
+               (success,message,safe_error_code)
            )
 #set rusult把结果放进去;future.result把结果拿出来
   
@@ -284,13 +332,13 @@ class NavigateToPoseSkill(Node): #定义一种对象类型，继承ROS2的node
        if place not in self.locations:
           result.success=False
           result.message=f'Unknown location:{place}.'
-          result.error_code=0
+          result.error_code=ERROR_UNKNOWN_LOCATION  # [优化改动] 使用明确错误码 1001 区分成功码 0
           goal_handle.abort()
           return result
        if self.task_active:
           result.success=False
           result.message='NavigateSkill is already active.'
-          result.error_code=0
+          result.error_code=ERROR_SKILL_BUSY  # [优化改动] 使用明确错误码 1002 区分成功码 0
           goal_handle.abort()
           return result
         

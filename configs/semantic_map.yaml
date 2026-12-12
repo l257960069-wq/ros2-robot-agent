@@ -1,0 +1,39 @@
+# Unified Semantic Map Configuration
+# Shared by TaskPlanner (LLM grounding), PlanValidator (guardrail),
+# RobotAgent, and NavigateToPoseSkill (Nav2 metric poses).
+
+frame_id: map
+
+locations:
+  kitchen:
+    description: "厨房区域，适合取物或巡检"
+    pose:
+      x: 2.0
+      y: 1.0
+      yaw: 0.0
+    allow_for_llm: true
+
+  room:
+    description: "卧室/休息房间，适合休息或停靠"
+    pose:
+      x: 0.8777634
+      y: -1.75424587
+      yaw: -0.0092468
+    allow_for_llm: true
+
+  # Benchmark / fault-injection waypoints (disabled for normal LLM planning)
+  blocked:
+    description: "基准测试用阻塞目标点"
+    pose:
+      x: 2.3794236
+      y: 2.16840243
+      yaw: -0.00143432617
+    allow_for_llm: false
+
+  unreachable:
+    description: "基准测试用不可达目标点"
+    pose:
+      x: 100.0
+      y: 100.0
+      yaw: 0.0
+    allow_for_llm: false

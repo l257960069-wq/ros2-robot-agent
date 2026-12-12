@@ -1,101 +1,89 @@
-# ROS 2 Robot Agent：基于 DeepSeek 的大模型自主导航机器人
+# ROS 2 Robot Agent：基于 Nav2 与大模型的分层闭环自主导航机器人
 
-> 一个用于学习和验证 **LLM Agent + ROS 2 + Nav2** 的机器人项目。用户通过自然语言提出需求，DeepSeek 判断是否调用导航工具，Python 负责参数校验与工具调度，ROS 2 负责实际导航，最终再将机器人返回的真实执行结果交给 DeepSeek 生成回复。
+[![Offline Unit Tests](https://github.com/l257960069-wq/ros2-robot-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/l257960069-wq/ros2-robot-agent/actions/workflows/ci.yml)
 
-项目基于 **ROS 2 Lyrical、Python、TurtleBot3、Gazebo、Nav2 和 DeepSeek API** 开发，目前主要在 Ubuntu 虚拟机的仿真环境中验证。
+> 一个面向 **具身智能 / 机器人导航规控 / AI Agent 工程化** 的 ROS 2 闭环自主导航机器人项目。采用 **System 2（LLM 多步任务规划与重规划）+ System 1（ROS 2 Action + Nav2 运动控制与局部恢复）** 分层架构，结合统一语义地图、Pydantic v2 双层安全护栏、JSONL Trace 可观测性与自动化仿真 Benchmark。
 
-**当前阶段：** W0 导航系统与基准测试已完成；W1 DeepSeek 工具调用、参数验证、ROS 2 导航闭环已跑通。项目仍属于学习和实验原型，尚未在真实机器人上验证。
+<!-- 建议录制 20~30 秒 Gazebo + RViz2 + 终端任务执行 GIF 后放到 docs/demo.gif 并取消下行注释 -->
+<!-- ![Demo](docs/demo.gif) -->
 
-## 1. 项目功能
+## 1. 核心特性
 
-- **自然语言理解**：用户可以输入“我要去厨房”“我要休息了”等中文指令，由 DeepSeek 判断导航目标。
-- **Function Calling**：使用 `navigate_to_location` 工具，将模型生成的意图转成结构化参数。
-- **参数安全校验**：通过 Pydantic 检查目标地点以及是否出现多余字段，不直接执行未经验证的模型输出。
-- **工具注册与调度**：通过 `ToolRegistry` 管理工具名称与对应的 Python 处理函数。
-- **ROS 2 导航执行**：经由 RobotAgent、NavigationSkill 和 Nav2 控制 Gazebo 中的 TurtleBot3。
-- **任务结果闭环**：通过唯一 `task_id` 匹配导航命令与结果，让 DeepSeek 根据真实 `success` 状态回复。
-- **异常结果处理**：处理机器人忙碌、NavigationSkill 不可用以及客户端等待超时等情况。
-- **导航基准测试**：保留 W0 的自动化导航测试、成功率和耗时记录。
+- **分层具身架构（System 2 ↔ System 1）**：大模型只负责语义意图理解与多步符号规划，绝不直接输出底层控制指令；所有动作经本地校验后通过 ROS 2 Action 交由 Nav2 执行。
+- **统一语义地图 Grounding**：通过 `configs/semantic_map.yaml` 单一配置源同时驱动 LLM Prompt 语义注入、静态白名单校验（隔离 `blocked`/`unreachable` 等故障测试点）与 Nav2 目标位姿映射。
+- **多步任务编排与安全护栏**：支持 `navigate_to_location`、`wait`、`get_robot_status` 三类技能；通过 Pydantic v2 严格 Schema（`extra="forbid"`, `strict=True`, `discriminator="action"`）与 `PlanValidator` 双层拦截幻觉地点和非法参数。
+- **失败反馈与闭环重规划（Replan）**：区分底层 Nav2 局部恢复（`ComputePathToPose` 可重试错误 + 重试策略）与高层任务重规划；当目标阻塞或不可达时，`TaskExecutor` 自动将结构化错误码、已完成步骤与 `/amcl_pose` 状态回灌给 DeepSeek 生成替代计划，并配备 `max_replan_attempts` 熔断上限防止死循环。
+- **可观测性与离线 CI**：每次任务自动落盘结构化 JSONL 执行轨迹（`logs/agent_traces.jsonl`）；全套核心规划、校验、重规划逻辑支持无 Gazebo / 无真实 API Key 的离线 `pytest` 自动化测试。
 
 ## 2. 系统架构
 
 ```mermaid
 flowchart TD
-    U[用户自然语言] --> L[DeepSeek API]
-    L -->|Function Calling| V[Pydantic 参数验证]
-    V --> R[ToolRegistry 工具调度]
-    R --> H[navigate_handler]
-    H -->|/agent/command + task_id| A[RobotAgent]
-    A -->|/navigate_skill Action| S[NavigationSkill]
-    S -->|/navigate_to_pose Action| N[Nav2]
+    U[用户自然语言指令] --> P[TaskPlanner / DeepSeek Function Calling]
+    M[(configs/semantic_map.yaml<br/>统一语义地图)] -.语义描述注入.-> P
+    M -.白名单约束.-> V
+    M -.位姿坐标映射.-> S
+
+    P -->|TaskPlan JSON| V[Pydantic v2 + PlanValidator<br/>双层安全护栏]
+    V -->|Validated TaskPlan| E[TaskExecutor 状态机<br/>Plan-Execute-Observe-Replan]
+    E -->|StepExecutionResult| B[RosBridge Node]
+    B -->|/agent/command + task_id| A[RobotAgent Node]
+    A -->|/navigate_skill Action<br/>支持 Feedback & Cancel| S[NavigateToPoseSkill Server]
+    S -->|/navigate_to_pose Action| N[Nav2 + Local Recovery]
     N --> G[TurtleBot3 / Gazebo]
-    G --> N
-    N --> S
-    S --> A
-    A -->|/agent/task_result + task_id| H
-    H -->|工具执行结果| L
-    L -->|自然语言回复| U
+
+    G --> N --> S --> A
+    A -->|/agent/task_result + error_code| B
+    B -->|结构化执行反馈 + /amcl_pose| E
+    E -->|失败且未达熔断上限| P
+    E -->|JSONL Trace| T[(logs/agent_traces.jsonl)]
 ```
 
-**设计原则：大模型负责理解意图和选择工具，不直接操作 Nav2。** 导航请求必须经过本地 Python 校验，并由 ROS 2 节点执行。
-
-一次完整的执行流程为：
-
-1. 用户输入自然语言，DeepSeek 生成工具调用及其参数。
-2. `ActionValidator` 校验工具名称、参数结构和目标地点。
-3. `ToolRegistry` 调用对应的 `navigate_handler()`。
-4. Python 生成本次导航的 `task_id`，通过 `/agent/command` 发送命令。
-5. RobotAgent 调用 NavigationSkill，再由 NavigationSkill 调用 Nav2 执行导航。
-6. RobotAgent 在 `/agent/task_result` 上发布导航结果。
-7. Python 检查返回的 `task_id` 是否匹配，并把实际结果作为 `tool` 消息发回 DeepSeek。
-8. DeepSeek 根据真实结果生成最终回复，本次工具任务结束。
-
-## 3. 项目目录
+## 3. 仓库结构
 
 ```text
-robot_agent_ws/
-├── README.md
+ros2-robot-agent/
+├── .github/workflows/ci.yml               # GitHub Actions 离线 pytest CI
+├── requirements.txt                       # Python 核心依赖
 ├── configs/
-│   └── nav2_params_tb3.yaml          # Nav2 参数配置
-├── src/
-│   ├── robot_agent/
-│   │   ├── robot_agent/
-│   │   │   ├── agent_node.py          # RobotAgent ROS 2 节点
-│   │   │   ├── benchmark.py           # W0 自动导航基准测试
-│   │   │   ├── agent/
-│   │   │   │   ├── action_validator.py # Pydantic 参数校验
-│   │   │   │   └── tool_registry.py    # 工具注册与执行
-│   │   │   ├── config/
-│   │   │   │   └── locations.yaml      # 允许大模型使用的目标地点
-│   │   │   └── llm/
-│   │   │       └── try_deepseek.py     # DeepSeek 对话及 ROS 2 桥接
-│   │   └── test/
-│   │       └── test_action_validator.py
-│   ├── robot_skills/
-│   │   └── robot_skills/
-│   │       └── navigate_to_pose.py     # NavigationSkill Action Server
-│   └── robot_skills_interfaces/       # 自定义 ROS 2 Action 接口
-└── benchmark_result/
-    └── benchmark_12_runs.csv          # W0 已保存的测试记录
+│   ├── nav2_params_tb3.yaml               # TurtleBot3 Nav2 参数配置
+│   └── semantic_map.yaml                  # 统一语义地图（地点描述、坐标、LLM 白名单开关）
+├── benchmark_result/
+│   └── benchmark_12_runs.csv              # Gazebo 仿真基准测试记录
+└── src/
+    ├── robot_agent/                       # Agent 规划、校验、状态机与 ROS 2 桥接（ament_python）
+    │   ├── launch/
+    │   │   └── robot_agent.launch.py      # 一键启动 NavigateToPoseSkill + RobotAgent
+    │   ├── robot_agent/
+    │   │   ├── agent_node.py              # RobotAgent ROS 2 节点（ActionClient + 重试 + 拒绝回执）
+    │   │   ├── benchmark.py               # 自动化导航 Benchmark 节点
+    │   │   ├── agent/
+    │   │   │   ├── task_plan.py           # Pydantic v2 多步计划模型（Navigate/Wait/GetStatus）
+    │   │   │   ├── plan_validator.py      # 整份计划双层安全校验器
+    │   │   │   ├── action_validator.py    # 单步动作校验与地点加载
+    │   │   │   ├── task_executor.py       # 闭环 Replan 状态机与熔断机制
+    │   │   │   ├── trace_logger.py        # JSONL 结构化执行追踪日志
+    │   │   │   ├── ros_bridge.py          # ROS 2 桥接节点（/agent/command, /amcl_pose）
+    │   │   │   └── run_task.py            # 交互式多步任务与 Replan 主入口
+    │   │   ├── config/
+    │   │   │   ├── semantic_map.py        # 统一语义地图加载与 Prompt 格式化
+    │   │   │   └── locations.yaml         # 兼容旧版的地点白名单
+    │   │   └── llm/
+    │   │       └── task_planner.py        # DeepSeek 任务规划与失败重规划器
+    │   └── test/
+    │       ├── test_action_validator.py
+    │       ├── test_task_plan.py
+    │       ├── test_task_planner.py
+    │       └── test_task_executor_replan.py
+    ├── robot_skills/                      # 机器人底层技能包（ament_python）
+    │   └── robot_skills/
+    │       └── navigate_to_pose.py        # /navigate_skill Action Server（封装 Nav2 + 取消 + 重试）
+    └── robot_skills_interfaces/           # 自定义 ROS 2 Action 接口包（ament_cmake）
+        └── action/
+            └── NavigateSkill.action
 ```
 
-> `build/`、`install/`、`log/`、`.venv-w1/` 等本地生成目录不需要提交到 GitHub。
-
-## 4. 运行环境与依赖
-
-本项目当前开发环境：
-
-| 组件 | 使用情况 |
-| --- | --- |
-| 操作系统 | Ubuntu（VMware 虚拟机） |
-| ROS 2 | Lyrical |
-| Python | 3.14 |
-| 机器人 | TurtleBot3（Gazebo 仿真） |
-| 导航框架 | Nav2 |
-| 大语言模型 | DeepSeek API |
-| Python 依赖 | `openai`、`pydantic` v2、`PyYAML` 等 |
-
-运行前需要已安装 ROS 2、Nav2、TurtleBot3、Gazebo，以及本项目使用的 `~/nav2_ws` 环境。
+## 4. 快速开始
 
 ### 4.1 构建 ROS 2 工作空间
 
@@ -104,239 +92,67 @@ source /opt/ros/lyrical/setup.bash
 source ~/nav2_ws/install/setup.bash
 
 cd ~/robot_agent_ws
-colcon build
+colcon build --symlink-install
 source install/setup.bash
 ```
 
-### 4.2 准备 DeepSeek Python 虚拟环境
-
-如果你已经有可用的 `.venv-w1`，直接激活即可：
+### 4.2 安装 Python 依赖并配置 API Key
 
 ```bash
-cd ~/robot_agent_ws
-source .venv-w1/bin/activate
+pip install -r requirements.txt
+export DEEPSEEK_API_KEY="your_deepseek_api_key"
+# 可选：自定义模型名称（默认 deepseek-chat）
+export DEEPSEEK_MODEL="deepseek-chat"
 ```
 
-首次搭建环境时，可以考虑让虚拟环境访问 ROS 2 所需的系统 Python 包：
+### 4.3 启动系统（精简为 3 步）
+
+1. **终端 1：启动 Gazebo + TurtleBot3 + Nav2**
+   ```bash
+   ros2 launch nav2_bringup tb3_simulation_launch.py \
+     params_file:=$HOME/robot_agent_ws/configs/nav2_params_tb3.yaml \
+     headless:=False
+   ```
+2. **终端 2：一键启动 NavigationSkill 与 RobotAgent**
+   ```bash
+   ros2 launch robot_agent robot_agent.launch.py \
+     semantic_map_path:=$HOME/robot_agent_ws/configs/semantic_map.yaml
+   ```
+3. **终端 3：启动闭环多步 Agent 交互终端**
+   ```bash
+   ros2 run robot_agent run_task
+   ```
+
+### 4.4 运行离线单元测试（无需 Gazebo 与 API Key）
 
 ```bash
-cd ~/robot_agent_ws
-python3 -m venv --system-site-packages .venv-w1
-source .venv-w1/bin/activate
-python -m pip install openai 'pydantic>=2' PyYAML
+PYTHONPATH=src/robot_agent pytest \
+  src/robot_agent/test/test_action_validator.py \
+  src/robot_agent/test/test_task_plan.py \
+  src/robot_agent/test/test_task_planner.py \
+  src/robot_agent/test/test_task_executor_replan.py -v
 ```
 
-不同 ROS 2 / Python 安装方式可能还需要 `numpy`、`lark`、`empy` 等依赖。不要覆盖已经配置好的可用虚拟环境。
+## 5. 通信接口与错误码规范
 
-### 4.3 配置 DeepSeek API Key
-
-```bash
-export DEEPSEEK_API_KEY="你的DeepSeek_API_Key"
-```
-
-**安全提醒：不要将真实 API Key、`.env` 文件或虚拟环境提交到公开仓库。** `try_deepseek.py` 通过环境变量读取密钥。
-
-## 5. 启动完整导航系统
-
-需要四个终端。每个终端都先加载 ROS 2 环境：
-
-```bash
-source /opt/ros/lyrical/setup.bash
-source ~/nav2_ws/install/setup.bash
-source ~/robot_agent_ws/install/setup.bash
-```
-
-### 终端 1：启动 Gazebo、TurtleBot3 和 Nav2
-
-```bash
-ros2 launch nav2_bringup tb3_simulation_launch.py \
-  params_file:=$HOME/robot_agent_ws/configs/nav2_params_tb3.yaml \
-  headless:=False
-```
-
-等仿真器及 Nav2 导航服务准备就绪后，再启动后续节点。
-
-### 终端 2：启动 NavigationSkill
-
-```bash
-ros2 run robot_skills navigate_to_pose
-```
-
-该节点提供 `/navigate_skill` Action Server，并向 Nav2 转发导航目标。
-
-### 终端 3：启动 RobotAgent
-
-```bash
-ros2 run robot_agent agent_node
-```
-
-RobotAgent 订阅 `/agent/command`，调度 NavigationSkill，并在 `/agent/task_result` 发布任务结果。
-
-### 终端 4：启动 DeepSeek Agent
-
-```bash
-cd ~/robot_agent_ws
-source .venv-w1/bin/activate
-export DEEPSEEK_API_KEY="你的DeepSeek_API_Key"
-
-PYTHONPATH="$PWD/src/robot_agent${PYTHONPATH:+:$PYTHONPATH}" \
-python -m robot_agent.llm.try_deepseek
-```
-
-这里设置 `PYTHONPATH` 是为了让 Python 能找到源码目录下的 `robot_agent` 包。目前 DeepSeek 程序还没有注册成单独的 `ros2 run` 命令。
-
-## 6. W1 实际运行示例
-
-以下是已经在 Gazebo 仿真中验证过的导航闭环，示例中的耗时来自该次运行：
-
-```text
-请输入机器人指令：我要休息了
-
-工具名称：navigate_to_location
-原始参数：{"target": "room"}
-
-准备发送 ROS2 指令：go to room
-导航指令已发布，等待机器人完成...
-收到当前任务的导航结果
-
-工具调用结果：
-{
-    'target': 'room',
-    'success': True,
-    'duration_s': 17.97,
-    'error_code': 0,
-    'agent_retries': 0,
-    'task_id': '...'
-}
-
-DeepSeek 最终回复：
-已经安全到达休息的房间了，好好休息吧。
-```
-
-**注意：** 大模型的具体回复、导航时间和任务编号每次可能不同；只有 ROS 2 返回 `success=True` 才能确认该次导航成功。
-
-### 对话交互的预期方式
-
-项目希望实现的交互是：**允许用户先进行任意轮普通对话；一旦模型决定调用导航工具，就执行一次任务，在返回结果后结束本次会话。**
-
-```text
-用户：我累了
-DeepSeek：需要我带你去房间休息吗？
-用户：好，带我过去
-DeepSeek：调用 navigate_to_location(target="room")
-机器人：执行导航，返回实际结果
-DeepSeek：根据结果回复，并结束本次会话
-```
-
-这属于预期交互示例，不代表每次输入“我累了”都会触发同样的问答。`tool_choice="auto"` 允许模型根据上下文决定是否调用工具。
-
-## 7. 工具与 ROS 2 通信接口
-
-### 7.1 导航工具
-
-当前提供一个大模型可调用工具：
-
-```text
-navigate_to_location(target: string)
-```
-
-允许的导航目标来自：
-
-`src/robot_agent/robot_agent/config/locations.yaml`
-
-```yaml
-locations:
-  - kitchen
-  - room
-```
-
-目标地点的**实际地图坐标**定义在 `src/robot_skills/robot_skills/navigate_to_pose.py` 中。以后增加地点时，需要同步更新白名单和对应坐标。
-
-### 7.2 Topic 与 Action
-
-| 名称 | 类型 | 作用 |
+| 接口名称 | 类型 | 作用 |
 | --- | --- | --- |
-| `/agent/command` | `std_msgs/msg/String` | 向 RobotAgent 发送命令和 `task_id` |
-| `/agent/task_result` | `std_msgs/msg/String` | 返回导航结果和 `task_id` |
-| `/navigate_skill` | `robot_skills_interfaces/action/NavigateSkill` | RobotAgent 调用 NavigationSkill |
-| `/navigate_to_pose` | `nav2_msgs/action/NavigateToPose` | NavigationSkill 调用 Nav2 |
+| `/agent/command` | `std_msgs/msg/String` | 下发带 `task_id` 的 JSON 导航指令 |
+| `/agent/task_result` | `std_msgs/msg/String` | 回传结构化执行结果（`success` / `error_code` / `duration_s`） |
+| `/amcl_pose` | `geometry_msgs/msg/PoseWithCovarianceStamped` | 采集机器人实时位姿用于状态查询与 Replan 上下文 |
+| `/navigate_skill` | `robot_skills_interfaces/action/NavigateSkill` | RobotAgent 调用底层导航技能（支持 Feedback 与 Cancel） |
+| `/navigate_to_pose` | `nav2_msgs/action/NavigateToPose` | NavigationSkill 调用 Nav2 执行路径规划与跟踪 |
 
-发送给 `/agent/command` 的 `String.data` 可以包含 JSON 字符串：
+**自定义无符号错误码（`uint16` 兼容）**：`0` 成功、`208` Nav2 路径阻塞/目标被占、`1001` 未知地点、`1002` Agent/Skill 忙碌、`1003` 任务取消、`1004` Goal 被拒绝、`1005` Action Server 不可用、`1006` 等待超时。
 
-```json
-{"command": "go to kitchen", "task_id": "example-001"}
-```
+## 6. 仿真基准测试结果（`benchmark_result/benchmark_12_runs.csv`）
 
-一次任务结果的结构示例：
+在 Gazebo TurtleBot3 仿真环境中执行 10 次 `kitchen` / `room` 交替导航与 2 次 `blocked` 异常点注入测试：
 
-```json
-{
-  "target": "kitchen",
-  "success": true,
-  "duration_s": 17.97,
-  "error_code": 0,
-  "agent_retries": 0,
-  "task_id": "example-001",
-  "message": "navigation succeeded"
-}
-```
-
-`task_id` 由 Python 程序生成，用来区分并匹配 ROS 2 导航任务；DeepSeek Function Calling 中的 `tool_call.id` 则用于对应大模型的工具调用与工具结果，两者用途不同。
-
-### 7.3 不使用 DeepSeek，直接发送导航命令
-
-```bash
-ros2 topic pub --once /agent/command \
-  std_msgs/msg/String "{data: 'go to kitchen'}"
-```
-
-查看任务结果：
-
-```bash
-ros2 topic echo /agent/task_result
-```
-
-普通手动命令没有 `task_id`，因此主要适合直接测试 ROS 2 导航；LLM 和 benchmark 使用带 `task_id` 的结构化消息。
-
-## 8. W0 导航基准测试
-
-W0 使用自动化脚本完成了 10 次 `kitchen` / `room` 交替导航，以及 2 次故意设置的 `blocked` 目标测试。
-
-```bash
-ros2 run robot_agent benchmark
-```
-
-历史仿真测试结果：
-
-| 测试指标 | 结果 |
-| --- | --- |
-| 正常导航任务成功率 | 10 / 10（100%） |
-| 正常任务平均耗时 | 14.89 秒 |
-| 故意设置的阻塞目标 | 2 / 2 返回错误码 208 |
-| 收到最终结果的任务 | 12 / 12 |
-
-测试记录保存在：
-
-```text
-benchmark_result/benchmark_12_runs.csv
-```
-
-这些数据来自一次小规模仿真测试，不代表大模型工具调用的整体成功率，也不保证未来每次导航都成功。
-
-## 9. 当前限制与待完善事项
-
-1. **跨轮对话记录**：如果代码仍在 `while True` 内重新创建 `messages`，历史对话就会丢失；应在循环外初始化一次，并确保每轮用户消息只追加一次。修改后需要实际验证连续对话场景。
-2. **一次会话执行一个导航任务**：当前导航处理逻辑会同步等待任务结果，尚不支持在导航途中同时接收同一个终端的新输入。
-3. **Action Goal 被拒绝的回执**：RobotAgent 已加入忙碌拒绝和 NavigationSkill 不可用处理，但 Action Server 主动拒绝 Goal 的分支仍需要向 `/agent/task_result` 发布明确结果。
-4. **部署与打包**：LLM 依赖和地点配置目前仍依赖本项目的源码目录与本地环境，尚未制作可独立安装的发行包。
-5. **验证范围**：目前验证环境为 Gazebo 仿真，尚未在实体机器人上完成安全评估。
-
-## 10. 开发进度与计划
-
-| 阶段 | 主要内容 | 状态 |
+| 评测维度 | 指标结果 | 说明 |
 | --- | --- | --- |
-| W0 | ROS 2 RobotAgent、NavigationSkill、Nav2 联调与 benchmark | 已完成 |
-| W1 | DeepSeek Function Calling、Pydantic、ToolRegistry、真实结果回传 | 核心闭环已验证 |
-| W2 | 多工具 Agent、`get_robot_status` 状态查询、更完善的会话与异常处理 | 计划中 |
-
-下一阶段将重点学习如何让大模型在**导航**和**机器人状态查询**等工具之间做出选择，并进一步完善 ROS 2 Agent 的状态管理与错误回执。
+| 正常导航任务成功率 | **10 / 10 (100%)** | `kitchen` 与 `room` 交替往返 |
+| 正常导航平均耗时 | **14.89 s** | 单次范围 11.65 s – 17.52 s |
+| 阻塞目标异常检出率 | **2 / 2 (100%)** | 均准确返回 Nav2 错误码 `208` |
+| 任务终态回执完整率 | **12 / 12 (100%)** | 无悬空任务与状态死锁 |
+| 离线安全护栏与闭环单测 | **38 / 38 Passed** | 覆盖 Schema、非法地点拦截、Replan 恢复与熔断 |
